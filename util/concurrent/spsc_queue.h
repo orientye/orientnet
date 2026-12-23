@@ -10,19 +10,6 @@
 #include <cstdlib>
 #include <new>
 
-template <typename T>
-T load_consume(T const* addr) {
-  T v = *const_cast<T const volatile*>(addr);
-  std::atomic_thread_fence(std::memory_order_acquire);
-  return v;
-}
-
-template <typename T>
-void store_release(T* addr, T v) {
-  std::atomic_thread_fence(std::memory_order_release);
-  *const_cast<T volatile*>(addr) = v;
-}
-
 // cache line size on modern x86 processors (in bytes)
 size_t const cache_line_size = 64;
 
@@ -32,14 +19,14 @@ class SPSCQueue {
  public:
   SPSCQueue() {
     node* n = new node;
-    n->next_ = 0;
-    tail_ = head_ = first_ = tail_copy_ = n;
+    head_ = first_ = tail_copy_ = n;
+    tail_.store(n, std::memory_order_relaxed);
   }
 
   ~SPSCQueue() {
     node* n = first_;
     do {
-      node* next = n->next_;
+      node* next = n->next_.load(std::memory_order_relaxed);
       delete n;
       n = next;
     } while (n);
@@ -47,29 +34,33 @@ class SPSCQueue {
 
   void enqueue(T v) {
     node* n = alloc_node();
-    n->next_ = 0;
+    n->next_.store(nullptr, std::memory_order_relaxed);
     n->value_ = v;
-    store_release(&head_->next_, n);
+    // Publish the initialized node to the consumer.
+    head_->next_.store(n, std::memory_order_release);
     head_ = n;
   }
   // returns 'false' if queue is empty
   bool dequeue(T& v) {
-    if (load_consume(&tail_->next_)) {
-      v = tail_->next_->value_;
-      store_release(&tail_, tail_->next_);
-      return true;
-    } else {
+    node* tail = tail_.load(std::memory_order_relaxed);
+    node* next = tail->next_.load(std::memory_order_acquire);
+    if (!next) {
       return false;
     }
+
+    v = next->value_;
+    // Make the old tail available for reuse after reading the node.
+    tail_.store(next, std::memory_order_release);
+    return true;
   }
 
  private:  // internal node structure
   struct node {
-    node* next_;
+    std::atomic<node*> next_{nullptr};
     T value_;
   };
   // consumer part accessed mainly by consumer, infrequently be producer
-  node* tail_;  // tail of the queue
+  std::atomic<node*> tail_{nullptr};  // tail of the queue
   // delimiter between consumer part and producer part,so that they situated on
   // different cache lines
   char cache_line_pad_[cache_line_size];
@@ -84,13 +75,14 @@ class SPSCQueue {
 
     if (first_ != tail_copy_) {
       node* n = first_;
-      first_ = first_->next_;
+      first_ = first_->next_.load(std::memory_order_relaxed);
       return n;
     }
-    tail_copy_ = load_consume(&tail_);
+    // Acquire the consumer's progress before reusing released nodes.
+    tail_copy_ = tail_.load(std::memory_order_acquire);
     if (first_ != tail_copy_) {
       node* n = first_;
-      first_ = first_->next_;
+      first_ = first_->next_.load(std::memory_order_relaxed);
       return n;
     }
     node* n = new node;
