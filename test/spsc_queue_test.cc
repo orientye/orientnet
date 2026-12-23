@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,6 +85,35 @@ class CorrectTest {
   std::atomic<bool> produce_finish_;
 };
 
+struct ThrowingValue {
+  explicit ThrowingValue(int value = 0, bool fail_assignment = false)
+      : value(value), fail_assignment(fail_assignment) {
+    ++live;
+  }
+
+  ThrowingValue(const ThrowingValue& other)
+      : value(other.value), fail_assignment(other.fail_assignment) {
+    ++live;
+  }
+
+  ThrowingValue& operator=(const ThrowingValue& other) {
+    if (other.fail_assignment) {
+      throw std::runtime_error("copy assignment failed");
+    }
+    value = other.value;
+    fail_assignment = other.fail_assignment;
+    return *this;
+  }
+
+  ~ThrowingValue() { --live; }
+
+  static int live;
+  int value;
+  bool fail_assignment;
+};
+
+int ThrowingValue::live = 0;
+
 }  // namespace SQT
 
 //////////////////////////////////////////////////////////////////////
@@ -109,3 +139,39 @@ TEST_CASE("SPSCQueue perf") {}
 TEST_CASE("SPSCQueue destructor") {}
 
 TEST_CASE("SPSCQueue empty and full") {}
+
+TEST_CASE("SPSCQueue enqueue exception safety") {
+  using SQT::ThrowingValue;
+  const int initial_live = ThrowingValue::live;
+  {
+    SPSCQueue<ThrowingValue> queue;
+    ThrowingValue input(42);
+    ThrowingValue output;
+    ThrowingValue failing(0, true);
+    auto check_failed_enqueue = [&] {
+      bool threw = false;
+      try {
+        queue.enqueue(failing);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw);
+      CHECK_FALSE(queue.dequeue(output));
+    };
+
+    // The first failing enqueue allocates a new node.
+    check_failed_enqueue();
+
+    queue.enqueue(input);
+    REQUIRE(queue.dequeue(output));
+    CHECK(output.value == 42);
+
+    // Consuming the value made the old dummy node available for reuse.
+    check_failed_enqueue();
+
+    queue.enqueue(input);
+    REQUIRE(queue.dequeue(output));
+    CHECK(output.value == 42);
+  }
+  CHECK(ThrowingValue::live == initial_live);
+}

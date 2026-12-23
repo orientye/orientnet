@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
 
 // cache line size on modern x86 processors (in bytes)
@@ -33,15 +34,18 @@ class SPSCQueue {
   }
 
   void enqueue(T v) {
-    node* n = alloc_node();
-    n->next_.store(nullptr, std::memory_order_relaxed);
-    n->value_ = v;
+    // Own the detached node until its value has been assigned successfully.
+    std::unique_ptr<node> pending(alloc_node());
+    pending->next_.store(nullptr, std::memory_order_relaxed);
+    pending->value_ = v;
+    node* n = pending.release();
     // Publish the initialized node to the consumer.
     head_->next_.store(n, std::memory_order_release);
     head_ = n;
   }
   // returns 'false' if queue is empty
   bool dequeue(T& v) {
+    // Only the consumer updates tail_.
     node* tail = tail_.load(std::memory_order_relaxed);
     node* next = tail->next_.load(std::memory_order_acquire);
     if (!next) {
@@ -66,26 +70,23 @@ class SPSCQueue {
   char cache_line_pad_[cache_line_size];
   // producer part accessed only by producer
   node* head_;       // head of the queue
-  node* first_;      // last unused node (tail of node cache)
-  node* tail_copy_;  // helper (points somewhere between first_ and tail_)
+  node* first_;      // first cached node, or the cached consumer boundary
+  node* tail_copy_;  // last observed tail, excluded from the node cache
 
   node* alloc_node() {
     // first tries to allocate node from internal node cache,
     // if attempt fails, allocates node via ::operator new()
 
-    if (first_ != tail_copy_) {
-      node* n = first_;
-      first_ = first_->next_.load(std::memory_order_relaxed);
-      return n;
+    // Refresh the boundary only when the known reusable nodes are exhausted.
+    if (first_ == tail_copy_) {
+      tail_copy_ = tail_.load(std::memory_order_acquire);
     }
-    // Acquire the consumer's progress before reusing released nodes.
-    tail_copy_ = tail_.load(std::memory_order_acquire);
-    if (first_ != tail_copy_) {
-      node* n = first_;
-      first_ = first_->next_.load(std::memory_order_relaxed);
-      return n;
+    if (first_ == tail_copy_) {
+      return new node;
     }
-    node* n = new node;
+    // Only nodes strictly before the acquired tail can be reused.
+    node* n = first_;
+    first_ = n->next_.load(std::memory_order_relaxed);
     return n;
   }
 
