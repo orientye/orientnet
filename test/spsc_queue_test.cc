@@ -5,6 +5,8 @@
 #include "util/concurrent/spsc_queue.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -114,6 +116,18 @@ struct ThrowingValue {
 
 int ThrowingValue::live = 0;
 
+struct ReuseValue {
+  // Each new node default-constructs its payload. Enqueue inputs and the
+  // consumer's output use the other constructor.
+  ReuseValue() { default_constructions.fetch_add(1, std::memory_order_relaxed); }
+  explicit ReuseValue(std::size_t sequence) : sequence(sequence) {}
+
+  static std::atomic<std::size_t> default_constructions;
+  std::size_t sequence = 0;
+};
+
+std::atomic<std::size_t> ReuseValue::default_constructions{0};
+
 }  // namespace SQT
 
 //////////////////////////////////////////////////////////////////////
@@ -139,6 +153,70 @@ TEST_CASE("SPSCQueue perf") {}
 TEST_CASE("SPSCQueue destructor") {}
 
 TEST_CASE("SPSCQueue empty and full") {}
+
+TEST_CASE("SPSCQueue reuses nodes under concurrent FIFO traffic") {
+  using SQT::ReuseValue;
+  constexpr std::size_t message_count = 100000;
+  constexpr std::size_t windows[] = {1, 4};
+
+  for (const std::size_t window : windows) {
+    ReuseValue::default_constructions.store(0, std::memory_order_relaxed);
+    SPSCQueue<ReuseValue> queue;
+    ReuseValue output(message_count);
+    std::atomic<std::size_t> consumed{0};
+    std::atomic<bool> stop{false};
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(30);
+
+    std::thread producer([&] {
+      for (std::size_t sequence = 0; sequence < message_count; ++sequence) {
+        // Limit the backlog without synchronizing the queue's payload access.
+        while (sequence >= window &&
+               consumed.load(std::memory_order_relaxed) <= sequence - window) {
+          if (stop.load(std::memory_order_relaxed)) {
+            return;
+          }
+          std::this_thread::yield();
+        }
+        queue.enqueue(ReuseValue(sequence));
+      }
+    });
+
+    std::size_t received = 0;
+    bool timed_out = false;
+    while (received < message_count) {
+      if (!queue.dequeue(output)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          timed_out = true;
+          break;
+        }
+        std::this_thread::yield();
+        continue;
+      }
+      if (output.sequence != received) {
+        break;
+      }
+      ++received;
+      consumed.store(received, std::memory_order_relaxed);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    producer.join();
+
+    CAPTURE(window);
+    CAPTURE(received);
+    CAPTURE(output.sequence);
+    REQUIRE_FALSE(timed_out);
+    REQUIRE(received == message_count);
+    CHECK_FALSE(queue.dequeue(output));
+
+    const auto node_count =
+        ReuseValue::default_constructions.load(std::memory_order_relaxed);
+    CHECK(node_count >= 2);
+    // Allow extra allocations when the producer observes a stale tail.
+    CHECK(node_count < message_count / 10);
+  }
+}
 
 TEST_CASE("SPSCQueue enqueue exception safety") {
   using SQT::ThrowingValue;
